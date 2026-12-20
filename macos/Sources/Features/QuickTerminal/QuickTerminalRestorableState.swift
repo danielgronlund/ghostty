@@ -1,15 +1,16 @@
 import Cocoa
 
 struct QuickTerminalRestorableState: TerminalRestorable {
-    static var version: Int { 1 }
+    static var version: Int { 2 }
+    static var minimumVersion: Int { 1 }
 
-    var focusedSurface: String? {
-        internalState.focusedSurface
+    var tabs: [TabState<Ghostty.SurfaceView>] {
+        internalState.tabs ?? [
+            .init(tree: internalState.surfaceTree, focusedSurface: internalState.focusedSurface, titleOverride: nil),
+        ]
     }
 
-    var surfaceTree: SplitTree<Ghostty.SurfaceView> {
-        internalState.surfaceTree
-    }
+    var selectedIndex: Int { internalState.selectedIndex ?? 0 }
 
     var screenStateEntries: QuickTerminalScreenStateCache.Entries {
         internalState.screenStateEntries
@@ -19,7 +20,7 @@ struct QuickTerminalRestorableState: TerminalRestorable {
 
     init(from controller: QuickTerminalController) {
         controller.saveScreenState(exitFullscreen: true)
-        self.internalState = .init(from: controller)
+        self.internalState = controller.pendingRestorationState?.internalState ?? .init(from: controller)
     }
 
     init(copy other: QuickTerminalRestorableState) {
@@ -34,6 +35,12 @@ struct QuickTerminalRestorableState: TerminalRestorable {
 }
 
 extension QuickTerminalRestorableState {
+    struct TabState<ViewType: NSView & Codable & Identifiable>: Codable {
+        let tree: SplitTree<ViewType>
+        let focusedSurface: String?
+        let titleOverride: String?
+    }
+
     /// Internal State we use to perform unit tests
     ///
     /// Since we can't really change the type of `QuickTerminalRestorableState`
@@ -44,15 +51,23 @@ extension QuickTerminalRestorableState {
         let focusedSurface: String?
         let surfaceTree: SplitTree<ViewType>
         let screenStateEntries: QuickTerminalScreenStateCache.Entries
+
+        // MARK: - Version 2
+        var tabs: [TabState<ViewType>]?
+        var selectedIndex: Int?
     }
 }
 
 extension QuickTerminalRestorableState.InternalState where ViewType == Ghostty.SurfaceView {
     init(from controller: QuickTerminalController) {
         self.init(
-            focusedSurface: controller.focusedSurface?.id.uuidString,
-            surfaceTree: controller.surfaceTree,
+            focusedSurface: nil,
+            surfaceTree: .init(),
             screenStateEntries: controller.screenStateCache.stateByDisplay,
+            tabs: controller.tabs.map { tab in
+                .init(tree: tab.tree, focusedSurface: tab.titleSurface?.id.uuidString, titleOverride: tab.titleOverride)
+            },
+            selectedIndex: controller.tabs.firstIndex { $0.id == controller.selectedTabID },
         )
     }
 }

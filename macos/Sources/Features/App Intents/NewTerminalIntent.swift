@@ -116,6 +116,14 @@ struct NewTerminalIntent: AppIntent {
             }
 
         case .tab:
+            if let parent,
+               let quickTerminal = BaseTerminalController.controller(owning: parent) as? QuickTerminalController {
+                guard let view = quickTerminal.createTab(config: config, after: parent) else {
+                    return .result(value: .none)
+                }
+                return .result(value: await TerminalEntity(view: view))
+            }
+
             let newController = TerminalController.newTab(
                 ghostty,
                 from: parent?.window,
@@ -126,7 +134,7 @@ struct NewTerminalIntent: AppIntent {
 
         case .splitLeft, .splitRight, .splitUp, .splitDown:
             guard let parent,
-                  let controller = parent.window?.windowController as? BaseTerminalController else {
+                  let controller = BaseTerminalController.controller(owning: parent) else {
                 throw GhosttyIntentError.surfaceNotFound
             }
 

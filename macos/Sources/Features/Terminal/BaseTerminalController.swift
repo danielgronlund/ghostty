@@ -89,7 +89,7 @@ class BaseTerminalController: NSWindowController,
     private var derivedConfig: DerivedConfig
 
     /// Track whether background is forced opaque (true) or using config transparency (false)
-    var isBackgroundOpaque: Bool = false
+    @Published var isBackgroundOpaque: Bool = false
 
     /// The cancellables related to our focused surface.
     private var focusedSurfaceCancellables: Set<AnyCancellable> = []
@@ -247,18 +247,24 @@ class BaseTerminalController: NSWindowController,
     /// view relationship.
     static func controller(owning surface: Ghostty.SurfaceView) -> BaseTerminalController? {
         if let controller = surfaceControllers.object(forKey: surface),
-           controller.surfaceTree.contains(surface) {
+           controller.ownsSurface(surface) {
             return controller
         }
 
         if let controller = surface.window?.windowController as? BaseTerminalController,
-           controller.surfaceTree.contains(surface) {
+           controller.ownsSurface(surface) {
             return controller
         }
 
         return NSApp.windows
             .compactMap { $0.windowController as? BaseTerminalController }
-            .first { $0.surfaceTree.contains(surface) }
+            .first { $0.ownsSurface(surface) }
+    }
+
+    var surfaces: [Ghostty.SurfaceView] { Array(surfaceTree) }
+
+    func ownsSurface(_ surface: Ghostty.SurfaceView) -> Bool {
+        surfaceTree.contains(surface)
     }
 
     private static func updateSurfaceControllers(
@@ -545,6 +551,7 @@ class BaseTerminalController: NSWindowController,
     ) {
         // Setup our new split tree
         let oldTree = surfaceTree
+        let prepareUndo = surfaceTreeUndoContext(removesTree: newTree.isEmpty)
         surfaceTree = newTree
         if let newView {
             DispatchQueue.main.async {
@@ -562,6 +569,7 @@ class BaseTerminalController: NSWindowController,
             withTarget: self,
             expiresAfter: undoExpiration
         ) { target in
+            guard prepareUndo(target) else { return }
             target.surfaceTree = oldTree
             if let oldView {
                 DispatchQueue.main.async {
@@ -573,6 +581,7 @@ class BaseTerminalController: NSWindowController,
                 withTarget: target,
                 expiresAfter: target.undoExpiration
             ) { target in
+                guard prepareUndo(target) else { return }
                 target.replaceSurfaceTree(
                     newTree,
                     moveFocusTo: newView,
@@ -580,6 +589,11 @@ class BaseTerminalController: NSWindowController,
                     undoAction: undoAction)
             }
         }
+    }
+
+    /// Selects the tree that a split undo or redo belongs to before applying it.
+    func surfaceTreeUndoContext(removesTree: Bool) -> (BaseTerminalController) -> Bool {
+        { _ in true }
     }
 
     // MARK: Notifications
@@ -657,9 +671,8 @@ class BaseTerminalController: NSWindowController,
 
     @objc private func ghosttyDidCloseSurface(_ notification: Notification) {
         guard let target = notification.object as? Ghostty.SurfaceView else { return }
-        guard let node = surfaceTree.root?.node(view: target) else { return }
         closeSurface(
-            node,
+            target,
             withConfirmation: (notification.userInfo?["process_alive"] as? Bool) ?? false)
     }
 
@@ -792,7 +805,12 @@ class BaseTerminalController: NSWindowController,
 
     @objc private func ghosttyDidPresentTerminal(_ notification: Notification) {
         guard let target = notification.object as? Ghostty.SurfaceView else { return }
-        guard surfaceTree.contains(target) else { return }
+        guard ownsSurface(target) else { return }
+        if !surfaceTree.contains(target) {
+            focusSurface(target)
+            target.highlight()
+            return
+        }
 
         // Bring the window to front and focus the surface.
         window?.makeKeyAndOrderFront(nil)
@@ -952,7 +970,26 @@ class BaseTerminalController: NSWindowController,
             splitDidResize(node: resize.node, to: resize.ratio)
         case .drop(let drop):
             splitDidDrop(source: drop.payload, destination: drop.destination, zone: drop.zone)
+        case .dropTab(let drop):
+            splitDidDropTab(drop)
         }
+    }
+
+    private func splitDidDropTab(_ drop: TerminalSplitOperation.TabDrop) {
+        guard let delegate = NSApp.delegate as? AppDelegate, delegate.quickControllerInitialized else { return }
+        let source = delegate.quickController
+        guard let tab = source.tabs.first(where: { $0.id == drop.id }),
+              let node = tab.tree.root,
+              !tab.tree.contains(drop.destination),
+              let tree = try? surfaceTree.inserting(node: node, at: drop.destination, direction: drop.zone.splitDirection)
+        else { return }
+
+        // Register both sides together. Undo removes the subtree from the
+        // destination before restoring the original tab and its position.
+        undoManager?.beginUndoGrouping()
+        defer { undoManager?.endUndoGrouping() }
+        source.removeTabForSplit(drop.id)
+        replaceSurfaceTree(tree, moveFocusTo: tab.titleSurface, moveFocusFrom: focusedSurface, undoAction: "Move Tab to Split")
     }
 
     private func splitDidResize(node: SplitTree<Ghostty.SurfaceView>.Node, to newRatio: Double) {
@@ -969,13 +1006,7 @@ class BaseTerminalController: NSWindowController,
         destination: Ghostty.SurfaceView,
         zone: TerminalSplitDropZone
     ) {
-        // Map drop zone to split direction
-        let direction: SplitTree<Ghostty.SurfaceView>.NewDirection = switch zone {
-        case .top: .up
-        case .bottom: .down
-        case .left: .left
-        case .right: .right
-        }
+        let direction = zone.splitDirection
 
         // Check if source is in our tree
         if let sourceNode = surfaceTree.root?.node(view: source) {
@@ -1514,7 +1545,7 @@ extension BaseTerminalController: NSMenuItemValidation {
     /// Calling ``ghostty_surface_set_color_scheme`` triggers
     /// ``syncAppearance(_:)`` via notification,
     /// so we avoid redundant calls.
-    func updateColorSchemeForSurfaceTree() {
+    func updateColorSchemeForSurfaceTree(force: Bool = false) {
         /// Derive the target scheme from `window-theme` or system appearance.
         /// We set the scheme on surfaces so they pick the correct theme
         /// and let ``syncAppearance(_:)`` update the window accordingly.
@@ -1527,7 +1558,7 @@ extension BaseTerminalController: NSMenuItemValidation {
         } else {
             scheme = GHOSTTY_COLOR_SCHEME_LIGHT
         }
-        guard scheme != appliedColorScheme else {
+        guard force || scheme != appliedColorScheme else {
             return
         }
         for surfaceView in surfaceTree {

@@ -23,11 +23,9 @@ class QuickTerminalWindow: NSPanel {
 
         // Remove the title completely. This will make the window square. One
         // downside is it also hides the cursor indications of resize but the
-        // window remains resizable.
+        // window remains resizable. The nib gives the panel its nonactivating
+        // style at initialization so AppKit and the window server agree on focus.
         self.styleMask.remove(.titled)
-
-        // We don't want to activate the owning app when quick terminal is triggered.
-        self.styleMask.insert(.nonactivatingPanel)
     }
 
     /// This is set to the frame prior to setting `contentView`. This is purely a hack to workaround

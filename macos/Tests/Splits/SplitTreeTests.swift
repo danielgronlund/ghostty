@@ -41,6 +41,22 @@ struct SplitTreeTests {
         try Self.makeHorizontalSplit()
     }
 
+    @Test func insertSubtreePreservesPaneLayout() throws {
+        let (dragged, first, second) = try Self.makeHorizontalSplit()
+        let destination = MockView()
+        let target = SplitTree(view: destination)
+        let merged = try target.inserting(node: #require(dragged.root), at: destination, direction: .down)
+
+        guard case .split(let split) = merged.root else {
+            Issue.record("Expected a split containing the target pane and the dragged tree")
+            return
+        }
+        #expect(split.direction == .vertical)
+        #expect(split.left == .leaf(view: destination))
+        #expect(split.right == dragged.root)
+        #expect(Array(merged) == [destination, first, second])
+    }
+
     // MARK: - Empty and Non-Empty
 
     @Test func emptyTreeIsEmpty() {

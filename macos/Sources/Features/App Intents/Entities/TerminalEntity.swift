@@ -69,7 +69,7 @@ struct TerminalEntity: AppEntity {
         }
 
         // Determine the kind based on the window controller type
-        if view.window?.windowController is QuickTerminalController {
+        if BaseTerminalController.controller(owning: view) is QuickTerminalController {
             self.kind = .quick
         } else {
             self.kind = .normal
@@ -122,7 +122,7 @@ struct TerminalEntity: AppEntity {
         // Wait for the title and pwd then get latest pid and screenshots.
         // This should gave SurfaceView enough time to layout in the window and we can get the most recent process's PID
         // Determine the kind based on the window controller type
-        if view.window?.windowController is QuickTerminalController {
+        if BaseTerminalController.controller(owning: view) is QuickTerminalController {
             self.kind = .quick
         } else {
             self.kind = .normal
@@ -187,9 +187,7 @@ struct TerminalQuery: EntityStringQuery, EnumerableEntityQuery {
         }
 
         // Get all our surfaces
-        return controllers.flatMap {
-            $0.surfaceTree.root?.leaves() ?? []
-        }
+        return controllers.flatMap(\.surfaces)
     }
 }
 

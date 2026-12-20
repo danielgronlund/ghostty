@@ -139,9 +139,14 @@ extension SplitTree {
     /// Insert a new view at the given view point by creating a split in the given direction.
     /// This will always reset the zoomed state of the tree.
     func inserting(view: ViewType, at: ViewType, direction: NewDirection) throws -> Self {
+        try inserting(node: .leaf(view: view), at: at, direction: direction)
+    }
+
+    /// Insert a subtree alongside a pane, preserving the subtree's layout.
+    func inserting(node: Node, at: ViewType, direction: NewDirection) throws -> Self {
         guard let root else { throw SplitError.viewNotFound }
         return .init(
-            root: try root.inserting(view: view, at: at, direction: direction),
+            root: try root.inserting(node: node, at: at, direction: direction),
             zoomed: nil)
     }
     /// Find a node containing a view with the specified ID.
@@ -515,17 +520,8 @@ extension SplitTree.Node {
 
     /// Inserts a new view into the split tree by creating a split at the location of an existing view.
     ///
-    /// This method creates a new split node containing both the existing view and the new view,
-    /// The position of the new view relative to the existing view is determined by the direction parameter.
-    ///
-    /// - Parameters:
-    ///   - view: The new view to insert into the tree
-    ///   - at: The existing view at whose location the split should be created
-    ///   - direction: The direction relative to the existing view where the new view should be placed
-    ///
-    /// - Note: If the existing view (`at`) is not found in the tree, this method does nothing. We should
-    /// maybe throw instead but at the moment we just do nothing.
-    func inserting(view: ViewType, at: ViewType, direction: NewDirection) throws -> Self {
+    /// Replace the target leaf with a split containing the leaf and the new subtree.
+    fileprivate func inserting(node: Node, at: ViewType, direction: NewDirection) throws -> Self {
         // Get the path to our insertion point. If it doesn't exist we do
         // nothing.
         guard let path = path(to: .leaf(view: at)) else {
@@ -534,30 +530,29 @@ extension SplitTree.Node {
 
         // Determine split direction and which side the new view goes on
         let splitDirection: SplitTree.Direction
-        let newViewOnLeft: Bool
+        let newNodeOnLeft: Bool
         switch direction {
         case .left:
             splitDirection = .horizontal
-            newViewOnLeft = true
+            newNodeOnLeft = true
         case .right:
             splitDirection = .horizontal
-            newViewOnLeft = false
+            newNodeOnLeft = false
         case .up:
             splitDirection = .vertical
-            newViewOnLeft = true
+            newNodeOnLeft = true
         case .down:
             splitDirection = .vertical
-            newViewOnLeft = false
+            newNodeOnLeft = false
         }
 
         // Create the new split node
-        let newNode: Node = .leaf(view: view)
         let existingNode: Node = .leaf(view: at)
         let newSplit: Node = .split(.init(
             direction: splitDirection,
             ratio: 0.5,
-            left: newViewOnLeft ? newNode : existingNode,
-            right: newViewOnLeft ? existingNode : newNode
+            left: newNodeOnLeft ? node : existingNode,
+            right: newNodeOnLeft ? existingNode : node
         ))
 
         // Replace the node at the path with the new split

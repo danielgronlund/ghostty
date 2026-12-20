@@ -853,10 +853,6 @@ pub const Action = union(enum) {
     ///
     ///   - Only one quick terminal instance can exist at a time.
     ///
-    ///   - Unlike normal terminal windows, the quick terminal will not be
-    ///     restored when the application is restarted on systems that support
-    ///     window restoration like macOS.
-    ///
     ///   - On Linux, the quick terminal is only supported on Wayland and not
     ///     X11, and only on Wayland compositors that support the `wlr-layer-shell-v1`
     ///     protocol. In practice, this means that only GNOME users would not be
@@ -869,9 +865,6 @@ pub const Action = union(enum) {
     ///     & Windows > Window Management > Desktop Effects, and enable the
     ///     plugin in the plugin list. Ghostty would then need to be restarted
     ///     fully for this to take effect.
-    ///
-    ///   - Quick terminal tabs are only supported on Linux and not on macOS.
-    ///     This is because tabs on macOS require a title bar.
     ///
     ///   - On macOS, a fullscreened quick terminal will always be in non-native
     ///     fullscreen mode. This is a requirement due to how the quick terminal

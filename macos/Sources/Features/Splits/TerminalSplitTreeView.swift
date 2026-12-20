@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// A single operation within the split tree.
 ///
@@ -7,6 +8,7 @@ import SwiftUI
 enum TerminalSplitOperation {
     case resize(Resize)
     case drop(Drop)
+    case dropTab(TabDrop)
 
     struct Resize {
         let node: SplitTree<Ghostty.SurfaceView>.Node
@@ -21,6 +23,12 @@ enum TerminalSplitOperation {
         let destination: Ghostty.SurfaceView
 
         /// The zone it was dropped to determine how to split the destination.
+        let zone: TerminalSplitDropZone
+    }
+
+    struct TabDrop {
+        let id: UUID
+        let destination: Ghostty.SurfaceView
         let zone: TerminalSplitDropZone
     }
 }
@@ -105,7 +113,7 @@ private struct TerminalSplitLeaf: View {
                 // so it is a proper invalid drop zone.
                 if !isSelfDragging {
                     Color.clear
-                        .onDrop(of: [.ghosttySurfaceId], delegate: SplitDropDelegate(
+                        .onDrop(of: [.ghosttySurfaceId, .ghosttyQuickTerminalTab], delegate: SplitDropDelegate(
                             dropState: $dropState,
                             viewSize: geometry.size,
                             destinationSurface: surfaceView,
@@ -142,7 +150,7 @@ private struct TerminalSplitLeaf: View {
         let action: (TerminalSplitOperation) -> Void
 
         func validateDrop(info: DropInfo) -> Bool {
-            info.hasItemsConforming(to: [.ghosttySurfaceId])
+            info.hasItemsConforming(to: [.ghosttySurfaceId, .ghosttyQuickTerminalTab])
         }
 
         func dropEntered(info: DropInfo) {
@@ -165,6 +173,17 @@ private struct TerminalSplitLeaf: View {
         func performDrop(info: DropInfo) -> Bool {
             let zone = TerminalSplitDropZone.calculate(at: info.location, in: viewSize)
             dropState = .idle
+
+            if let provider = info.itemProviders(for: [.ghosttyQuickTerminalTab]).first {
+                _ = provider.loadDataRepresentation(for: .ghosttyQuickTerminalTab) { [weak destinationSurface] data, _ in
+                    guard let data, let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) else { return }
+                    DispatchQueue.main.async {
+                        guard let destinationSurface else { return }
+                        action(.dropTab(.init(id: id, destination: destinationSurface, zone: zone)))
+                    }
+                }
+                return true
+            }
 
             // Load the dropped surface asynchronously using Transferable
             let providers = info.itemProviders(for: [.ghosttySurfaceId])
@@ -196,6 +215,15 @@ enum TerminalSplitDropZone: String, Equatable {
     case bottom
     case left
     case right
+
+    var splitDirection: SplitTree<Ghostty.SurfaceView>.NewDirection {
+        switch self {
+        case .top: .up
+        case .bottom: .down
+        case .left: .left
+        case .right: .right
+        }
+    }
 
     /// Determines which drop zone the cursor is in based on proximity to edges.
     ///

@@ -2,6 +2,8 @@
 .*.swp
 .swp
 *.log
+*.profraw
+*.profdata
 .DS_Store
 .vscode/
 .direnv/

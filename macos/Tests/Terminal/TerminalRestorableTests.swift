@@ -9,7 +9,7 @@ struct TerminalRestorableTests {
         #expect(TerminalRestorableState.version == 7)
         #expect(TerminalRestorableState.minimumVersion == 5)
 
-        #expect(QuickTerminalRestorableState.version == 1)
+        #expect(QuickTerminalRestorableState.version == 2)
         #expect(QuickTerminalRestorableState.minimumVersion == 1)
     }
 
@@ -31,10 +31,37 @@ struct TerminalRestorableTests {
         let decoded: CodableBridge<DummyQuickTerminalRestorableState> = try unarchive(v1QTData, className: "CodableBridge<QuickTerminal>")
         let state = decoded.value.internalState
 
+        #expect(state.tabs == nil)
+        #expect(state.selectedIndex == nil)
         #expect(state.focusedSurface == "123")
         #expect(state.screenStateEntries.isEmpty)
         #expect(state.surfaceTree.contains(where: { $0.id.uuidString == "2F2F2D93-944C-474A-83BA-4DC1868C3EB9" }))
         #expect(state.surfaceTree.contains(where: { $0.id.uuidString == "994C673F-B4C5-49EE-B044-65006652636D" }))
+    }
+
+    @MainActor
+    @Test func quickTerminalRestorableWithTabs() throws {
+        let first = try SplitTreeTests.makeHorizontalSplit()
+        let second = try SplitTreeTests.makeHorizontalSplit()
+        let state = DummyQuickTerminalRestorableState(.init(
+            focusedSurface: nil,
+            surfaceTree: .init(),
+            screenStateEntries: [:],
+            tabs: [
+                .init(tree: first.0, focusedSurface: first.2.id.uuidString, titleOverride: "First"),
+                .init(tree: second.0, focusedSurface: second.1.id.uuidString, titleOverride: nil),
+            ],
+            selectedIndex: 1
+        ))
+        let data = try JSONEncoder().encode(state)
+        let decoded = try JSONDecoder().decode(DummyQuickTerminalRestorableState.self, from: data).internalState
+
+        #expect(decoded.selectedIndex == 1)
+        let tabs = try #require(decoded.tabs)
+        #expect(tabs.map(\.titleOverride) == ["First", nil])
+        #expect(tabs.map(\.focusedSurface) == [first.2.id.uuidString, second.1.id.uuidString])
+        #expect(tabs[0].tree.contains { $0.id == first.1.id })
+        #expect(tabs[1].tree.contains { $0.id == second.2.id })
     }
 
     // To generate old data: created a dummy class, archive, and copy the printed result

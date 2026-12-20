@@ -7,6 +7,39 @@ import GhosttyKit
 class QuickTerminalController: BaseTerminalController {
     override var windowNibName: NSNib.Name? { "QuickTerminal" }
 
+    struct Tab: Identifiable {
+        let id = UUID()
+        var tree: SplitTree<Ghostty.SurfaceView>
+        var focusedSurface: Ghostty.SurfaceView?
+        var titleOverride: String?
+
+        var titleSurface: Ghostty.SurfaceView? {
+            if let focusedSurface, tree.contains(focusedSurface) { return focusedSurface }
+            return tree.first
+        }
+    }
+
+    /// Only the selected tab's tree is mounted in the panel. Other tabs keep
+    /// their surface views and PTYs alive here while they are offscreen.
+    @Published private(set) var tabs: [Tab] = []
+    @Published private(set) var selectedTabID: Tab.ID?
+    private var selectedTabIndex: Int? { tabs.firstIndex { $0.id == selectedTabID } }
+    private var switchingTabs = false
+    private var initialSurfaceConfig: Ghostty.SurfaceConfiguration?
+
+    var hasMultipleTabs: Bool { tabs.count > 1 }
+
+    /// Match the regular title bar by using the pane that meets the tab bar.
+    var tabBarSurface: Ghostty.SurfaceView? {
+        guard let root = surfaceTree.zoomed ?? surfaceTree.root else { return nil }
+        if let focusedSurface, let node = root.node(view: focusedSurface),
+           root.spatial().doesBorder(side: .up, from: node) {
+            return focusedSurface
+        }
+
+        return root.leftmostLeaf()
+    }
+
     /// The position for the quick terminal.
     let position: QuickTerminalPosition
 
@@ -20,6 +53,9 @@ class QuickTerminalController: BaseTerminalController {
 
     // The active space when the quick terminal was last shown.
     private var previousActiveSpace: CGSSpace?
+
+    private var pendingFocusLoss: DispatchWorkItem?
+    private var activatingApplication: NSRunningApplication?
 
     /// Cache for per-screen window state.
     let screenStateCache: QuickTerminalScreenStateCache
@@ -36,7 +72,7 @@ class QuickTerminalController: BaseTerminalController {
     /// This is set to false by init if the window managed by this controller should not be restorable.
     /// For example, terminals executing custom scripts are not restorable.
     let restorable: Bool
-    private var restorationState: QuickTerminalRestorableState?
+    private(set) var pendingRestorationState: QuickTerminalRestorableState?
 
     init(_ ghostty: Ghostty.App,
          position: QuickTerminalPosition = .top,
@@ -51,7 +87,8 @@ class QuickTerminalController: BaseTerminalController {
         // as the script. We may want to revisit this behavior when we have scrollback
         // restoration.
         restorable = (base?.command ?? "") == ""
-        self.restorationState = restorationState
+        self.pendingRestorationState = restorationState
+        self.initialSurfaceConfig = base
         self.screenStateCache = QuickTerminalScreenStateCache(stateByDisplay: restorationState?.screenStateEntries ?? [:])
         // Important detail here: we initialize with an empty surface tree so
         // that we don't start a terminal process. This gets started when the
@@ -77,7 +114,7 @@ class QuickTerminalController: BaseTerminalController {
             object: nil)
         center.addObserver(
             self,
-            selector: #selector(closeWindow(_:)),
+            selector: #selector(onCloseWindow(_:)),
             name: .ghosttyCloseWindow,
             object: nil
         )
@@ -86,10 +123,24 @@ class QuickTerminalController: BaseTerminalController {
             selector: #selector(onNewTab),
             name: Ghostty.Notification.ghosttyNewTab,
             object: nil)
+        for name in [
+            Ghostty.Notification.ghosttyGotoTab,
+            .ghosttyMoveTab,
+            .ghosttyCloseTab,
+            .ghosttyCloseOtherTabs,
+            .ghosttyCloseTabsOnTheRight,
+        ] {
+            center.addObserver(self, selector: #selector(onTabAction(_:)), name: name, object: nil)
+        }
         center.addObserver(
             self,
             selector: #selector(windowDidResize(_:)),
             name: NSWindow.didResizeNotification,
+            object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(workspaceDidActivateApplication(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
             object: nil)
     }
 
@@ -101,6 +152,8 @@ class QuickTerminalController: BaseTerminalController {
         // Remove all of our notificationcenter subscriptions
         let center = NotificationCenter.default
         center.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        pendingFocusLoss?.cancel()
 
         // Make sure we restore our hidden dock
         hiddenDock = nil
@@ -138,7 +191,10 @@ class QuickTerminalController: BaseTerminalController {
 
         // Setup our content
         window.contentView = TerminalViewContainer {
-            TerminalView(ghostty: ghostty, viewModel: self, delegate: self)
+            VStack(spacing: 0) {
+                QuickTerminalTabBar(controller: self)
+                TerminalView(ghostty: ghostty, viewModel: self, delegate: self)
+            }
         }
 
         // Clear out our frame at this point, the fixup from above is complete.
@@ -165,61 +221,65 @@ class QuickTerminalController: BaseTerminalController {
 
     override func windowDidResignKey(_ notification: Notification) {
         super.windowDidResignKey(notification)
+        scheduleFocusLossCheck()
+    }
 
-        // If we're not visible then we don't want to run any of the logic below
-        // because things like resetting our previous app assume we're visible.
-        // windowDidResignKey will also get called after animateOut so this
-        // ensures we don't run logic twice.
-        guard visible else { return }
+    @objc private func workspaceDidActivateApplication(_ notification: Notification) {
+        guard visible,
+              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        activatingApplication = app
+        scheduleFocusLossCheck()
+    }
 
-        // We don't animate out if there is a modal sheet being shown currently.
-        // This lets us show alerts without causing the window to disappear.
-        guard window?.attachedSheet == nil else { return }
+    private func scheduleFocusLossCheck() {
+        guard visible, pendingFocusLoss == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.checkForFocusLoss() }
+        pendingFocusLoss = work
 
-        // If our app is still active, then it means that we're switching
-        // to another window within our app, so we remove the previous app
-        // so we don't restore it.
-        if NSApp.isActive {
-            self.previousApp = nil
+        // Window focus and the active Space can change in either order. Give
+        // AppKit and the workspace a chance to settle before deciding to hide.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
+    }
+
+    private func checkForFocusLoss() {
+        pendingFocusLoss = nil
+        let activatingApplication = self.activatingApplication
+        self.activatingApplication = nil
+
+        guard visible, let window, window.attachedSheet == nil else { return }
+
+        // A nonactivating panel can remain key in AppKit after another app
+        // takes over. A new foreground app is evidence of focus loss even
+        // if AppKit didn't deliver windowDidResignKey.
+        let otherAppActivated = activatingApplication.map {
+            $0.processIdentifier == NSWorkspace.shared.frontmostApplication?.processIdentifier
+        } ?? false
+        guard !window.isKeyWindow || otherAppActivated else { return }
+
+        if NSApp.isFrontmost { previousApp = nil }
+        hiddenDock?.restore()
+        guard derivedConfig.quickTerminalAutoHide else { return }
+
+        let space = CGSSpace.active()
+        guard !otherAppActivated,
+              derivedConfig.quickTerminalSpaceBehavior == .move,
+              previousActiveSpace != space else {
+            animateOut()
+            return
         }
 
-        // Regardless of autohide, we always want to bring the dock back
-        // when we lose focus.
-        hiddenDock?.restore()
-
-        if derivedConfig.quickTerminalAutoHide {
-            switch derivedConfig.quickTerminalSpaceBehavior {
-            case .remain:
-                // If we lose focus on the active space, then we can animate out
-                animateOut()
-
-            case .move:
-                let currentActiveSpace = CGSSpace.active()
-                if previousActiveSpace == currentActiveSpace {
-                    // We haven't moved spaces. We lost focus to another app on the
-                    // current space. Animate out.
-                    animateOut()
-                } else {
-                    // We've moved to a different space.
-
-                    // If we're fullscreen, we need to exit fullscreen because the visible
-                    // bounds may have changed causing a new behavior.
-                    if let fullscreenStyle, fullscreenStyle.isFullscreen {
-                        fullscreenStyle.exit()
-                        DispatchQueue.main.async {
-                            self.onToggleFullscreen()
-                        }
-                    }
-
-                    // Make the window visible again on this space
-                    DispatchQueue.main.async {
-                        self.window?.makeKeyAndOrderFront(nil)
-                    }
-
-                    self.previousActiveSpace = currentActiveSpace
-                }
+        // A Space change by itself can move the panel. An explicit handoff to
+        // another app is handled above, even if it also changed Spaces.
+        previousActiveSpace = space
+        if let fullscreenStyle, fullscreenStyle.isFullscreen {
+            fullscreenStyle.exit()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, visible, previousActiveSpace == space else { return }
+                onToggleFullscreen()
             }
         }
+        makeWindowKey(window, retries: 10)
     }
 
     override func windowDidResize(_ notification: Notification) {
@@ -248,38 +308,95 @@ class QuickTerminalController: BaseTerminalController {
 
     // MARK: Base Controller Overrides
 
+    override var surfaces: [Ghostty.SurfaceView] { tabs.flatMap { Array($0.tree) } }
+
+    override func ownsSurface(_ surface: Ghostty.SurfaceView) -> Bool {
+        tabs.contains { $0.tree.contains(surface) }
+    }
+
     override func focusSurface(_ view: Ghostty.SurfaceView) {
+        guard let tab = tabs.first(where: { $0.tree.contains(view) }) else { return }
+        selectTab(tab.id, focus: view)
         if visible {
-            // If we're visible, we just focus the surface as normal.
             super.focusSurface(view)
-            return
+        } else {
+            animateIn()
         }
-        // Check if target surface belongs to this quick terminal
-        guard surfaceTree.contains(view) else { return }
-        // Set the target surface as focused
-        DispatchQueue.main.async {
-            Ghostty.moveFocus(to: view)
+    }
+
+    func setTabTitle(_ title: String?, containing surface: Ghostty.SurfaceView) -> Bool {
+        guard let index = tabs.firstIndex(where: { $0.tree.contains(surface) }) else { return false }
+        if tabs[index].id == selectedTabID {
+            titleOverride = title
+        } else {
+            tabs[index].titleOverride = title
         }
-        // Animation completion handler will handle window/app activation
-        animateIn()
+        return true
+    }
+
+    override func focusedSurfaceDidChange(to view: Ghostty.SurfaceView?) {
+        guard let view, surfaceTree.contains(view) else { return }
+        super.focusedSurfaceDidChange(to: view)
+        if let index = selectedTabIndex, tabs[index].focusedSurface != view {
+            tabs[index].focusedSurface = view
+        }
+    }
+
+    override var titleOverride: String? {
+        didSet {
+            if let index = selectedTabIndex, tabs[index].titleOverride != titleOverride {
+                tabs[index].titleOverride = titleOverride
+            }
+        }
     }
 
     override func surfaceTreeDidChange(from: SplitTree<Ghostty.SurfaceView>, to: SplitTree<Ghostty.SurfaceView>) {
         super.surfaceTreeDidChange(from: from, to: to)
+        updateColorSchemeForSurfaceTree(force: true)
+        guard !switchingTabs, let index = selectedTabIndex else { return }
 
-        // If our surface tree is nil then we animate the window out. We
-        // defer reinitializing the tree to save some memory here.
         if to.isEmpty {
-            animateOut()
+            removeTabs([tabs[index].id])
+        } else {
+            tabs[index].tree = to
+            if !visible { animateIn() }
+        }
+    }
+
+    override func surfaceTreeUndoContext(removesTree: Bool) -> (BaseTerminalController) -> Bool {
+        guard let index = selectedTabIndex else { return { _ in false } }
+        let id = tabs[index].id
+        // Moving the last split to another window removes its original tab.
+        let removedTab = removesTree ? tabs[index] : nil
+        return { controller in
+            guard let controller = controller as? QuickTerminalController else { return false }
+            if !controller.tabs.contains(where: { $0.id == id }) {
+                guard let removedTab else { return false }
+                controller.tabs.insert(removedTab, at: min(index, controller.tabs.count))
+            }
+            controller.selectTab(id)
+            return true
+        }
+    }
+
+    override func closeSurface(_ view: Ghostty.SurfaceView, withConfirmation: Bool = true) {
+        guard !surfaceTree.contains(view) else {
+            super.closeSurface(view, withConfirmation: withConfirmation)
             return
         }
-
-        // If we're not empty (e.g. this isn't the first set) and we're
-        // not visible, then we animate in. This allows us to show the quick
-        // terminal when things such as undo/redo are done.
-        if !from.isEmpty && !visible {
-            animateIn()
-            return
+        guard let tab = tabs.first(where: { $0.tree.contains(view) }) else { return }
+        if withConfirmation && !view.processExited {
+            focusSurface(view)
+            super.closeSurface(view, withConfirmation: withConfirmation)
+        } else if let index = tabs.firstIndex(where: { $0.id == tab.id }),
+                  let node = tab.tree.root?.node(view: view) {
+            let tree = tab.tree.removing(node)
+            if tree.isEmpty {
+                removeTabs([tab.id])
+            } else {
+                tabs[index].tree = tree
+                tabs[index].focusedSurface = tabs[index].titleSurface
+            }
         }
     }
 
@@ -287,28 +404,20 @@ class QuickTerminalController: BaseTerminalController {
         _ node: SplitTree<Ghostty.SurfaceView>.Node,
         withConfirmation: Bool = true
     ) {
-        // If this isn't the root then we're dealing with a split closure.
-        if surfaceTree.root != node {
+        guard surfaceTree.root == node, case .leaf(let surface) = node else {
             super.closeSurface(node, withConfirmation: withConfirmation)
             return
         }
-
-        // If this isn't a final leaf then we're dealing with a split closure
-        guard case .leaf(let surface) = node else {
-            super.closeSurface(node, withConfirmation: withConfirmation)
-            return
-        }
-
-        // If its the root, we check if the process exited. If it did,
-        // then we do empty the tree.
+        guard let id = selectedTabID else { return }
         if surface.processExited {
-            surfaceTree = .init()
-            return
+            removeTabs([id])
+        } else if !hasMultipleTabs {
+            animateOut()
+        } else if withConfirmation {
+            requestCloseTabs([id])
+        } else {
+            closeTabs([id])
         }
-
-        // If its the root then we just animate out. We never actually allow
-        // the surface to fully close.
-        animateOut()
     }
 
     override func newSplit(
@@ -316,6 +425,8 @@ class QuickTerminalController: BaseTerminalController {
         direction: SplitTree<Ghostty.SurfaceView>.NewDirection,
         baseConfig config: Ghostty.SurfaceConfiguration? = nil
     ) -> Ghostty.SurfaceView? {
+        guard let tab = tabs.first(where: { $0.tree.contains(oldView) }) else { return nil }
+        if tab.id != selectedTabID { selectTab(tab.id, focus: oldView) }
         var config = config ?? Ghostty.SurfaceConfiguration()
         config.environmentVariables["GHOSTTY_QUICK_TERMINAL"] = "1"
         return super.newSplit(at: oldView, direction: direction, baseConfig: config)
@@ -356,38 +467,29 @@ class QuickTerminalController: BaseTerminalController {
         // Set previous active space
         self.previousActiveSpace = CGSSpace.active()
 
-        // If our surface tree is empty then we initialize a new terminal. The surface
-        // tree can be empty if for example we run "exit" in the terminal and force
-        // animate out.
-        if surfaceTree.isEmpty,
-           let ghostty_app = ghostty.app {
-            if let tree = restorationState?.surfaceTree, !tree.isEmpty {
-                surfaceTree = tree
-                let view = tree.first(where: { $0.id.uuidString == restorationState?.focusedSurface }) ?? tree.first!
-                focusedSurface = view
-                // Add a short delay to check if the correct surface is focused.
-                // Each SurfaceWrapper defaults its FocusedValue to itself; without this delay,
-                // the tree often focuses the first surface instead of the intended one.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    if !view.focused {
-                        self.focusedSurface = view
-                        self.makeWindowKey(window)
-                    }
+        if tabs.isEmpty {
+            if let restorationState = pendingRestorationState {
+                tabs = restorationState.tabs.compactMap { state in
+                    guard !state.tree.isEmpty else { return nil }
+                    return Tab(
+                        tree: state.tree,
+                        focusedSurface: state.tree.first { $0.id.uuidString == state.focusedSurface },
+                        titleOverride: state.titleOverride)
                 }
-            } else {
-                var config = Ghostty.SurfaceConfiguration()
-                config.environmentVariables["GHOSTTY_QUICK_TERMINAL"] = "1"
-
-                let view = Ghostty.SurfaceView(ghostty_app, baseConfig: config)
-                surfaceTree = SplitTree(view: view)
-                focusedSurface = view
+                if !tabs.isEmpty {
+                    selectTab(tabs[min(max(0, restorationState.selectedIndex), tabs.count - 1)].id)
+                }
+            }
+            if tabs.isEmpty {
+                insertTab(config: initialSurfaceConfig)
             }
         }
+        initialSurfaceConfig = nil
 
         // Animate the window in
         animateWindowIn(window: window, from: position)
         // Clear the restoration state after first use
-        restorationState = nil
+        pendingRestorationState = nil
     }
 
     func animateOut() {
@@ -396,6 +498,9 @@ class QuickTerminalController: BaseTerminalController {
         // Set our visibility state
         guard visible else { return }
         visible = false
+        pendingFocusLoss?.cancel()
+        pendingFocusLoss = nil
+        activatingApplication = nil
 
         // Notify the change
         NotificationCenter.default.post(
@@ -407,8 +512,13 @@ class QuickTerminalController: BaseTerminalController {
     }
 
     func saveScreenState(exitFullscreen: Bool) {
-        // If we are in fullscreen, then we exit fullscreen. We do this immediately so
-        // we have th correct window.frame for the save state below.
+        guard visible else { return }
+        saveVisibleScreenState(exitFullscreen: exitFullscreen)
+    }
+
+    private func saveVisibleScreenState(exitFullscreen: Bool) {
+        // Exit fullscreen before reading the frame. When hidden, keep the frame
+        // we cached before the hide animation moved the panel offscreen.
         if exitFullscreen, let fullscreenStyle, fullscreenStyle.isFullscreen {
             fullscreenStyle.exit()
         }
@@ -440,9 +550,12 @@ class QuickTerminalController: BaseTerminalController {
         // and lets us render off screen.
         window.level = .popUpMenu
 
-        // Move it to the visible position since animation requires this
+        // Order the panel in for animation and focus its pane as soon as the
+        // view hierarchy is ready. Don't make an empty panel key.
         DispatchQueue.main.async {
-            window.makeKeyAndOrderFront(nil)
+            guard self.visible else { return }
+            window.orderFront(nil)
+            self.makeWindowKey(window)
         }
 
         // If our dock position would conflict with our target location then
@@ -488,28 +601,18 @@ class QuickTerminalController: BaseTerminalController {
                 // requires the window is visible.
                 self.syncAppearance()
 
-                // Once our animation is done, we must grab focus since we can't grab
-                // focus of a non-visible window.
-                self.makeWindowKey(window)
-
-                // If our application is not active, then we grab focus. Its important
-                // we do this AFTER our window is animated in and focused because
-                // otherwise macOS will bring forward another window.
-                if !NSApp.isActive {
+                // On an ordinary desktop, keep the app activation that brings
+                // our menus forward. In a fullscreen Space, take keyboard focus
+                // through the panel so activation doesn't switch Spaces.
+                guard self.pendingFocusLoss == nil else { return }
+                if !NSApp.isActive, CGSSpace.active().type != .fullscreen {
+                    self.makeWindowKey(window)
                     NSApp.activate(ignoringOtherApps: true)
-
-                    // This works around a really funky bug where if the terminal is
-                    // shown on a screen that has no other Ghostty windows, it takes
-                    // a few (variable) event loop ticks until we can actually focus it.
-                    // https://github.com/ghostty-org/ghostty/issues/2409
-                    //
-                    // We wait one event loop tick to try it because under the happy
-                    // path (we have windows on this screen) it takes one event loop
-                    // tick for window.isKeyWindow to return true.
                     DispatchQueue.main.async {
-                        guard !window.isKeyWindow else { return }
                         self.makeWindowKey(window, retries: 10)
                     }
+                } else {
+                    self.makeWindowKey(window, retries: 10)
                 }
             }
         })
@@ -520,24 +623,20 @@ class QuickTerminalController: BaseTerminalController {
     ///
     /// The window must contain the focused surface for this terminal controller.
     private func makeWindowKey(_ window: NSWindow, retries: UInt8 = 0) {
-        // We must be visible
-        guard visible else { return }
+        guard visible, pendingFocusLoss == nil else { return }
 
-        // If our focused view is somehow not connected to this window then the
-        // function calls below do nothing. I don't think this is possible but
-        // we should guard against it because it is a Cocoa assertion.
-        guard let focusedSurface, focusedSurface.window == window else { return }
+        // Install the pane as first responder before asking the panel to take
+        // keyboard focus. SwiftUI may not have attached the selected pane yet.
+        if let focusedSurface, focusedSurface.window == window {
+            if window.firstResponder !== focusedSurface {
+                window.makeFirstResponder(focusedSurface)
+            }
+            if !window.isKeyWindow {
+                window.makeKeyAndOrderFront(nil)
+            }
+            if window.isKeyWindow, window.firstResponder === focusedSurface { return }
+        }
 
-        // The window must become top-level
-        window.makeKeyAndOrderFront(nil)
-
-        // The view must gain our keyboard focus
-        window.makeFirstResponder(focusedSurface)
-
-        // If our window is already key then we're done!
-        guard !window.isKeyWindow else { return }
-
-        // If we don't have retries then we're done
         guard retries > 0 else { return }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) {
@@ -546,7 +645,7 @@ class QuickTerminalController: BaseTerminalController {
     }
 
     private func animateWindowOut(window: NSWindow, to position: QuickTerminalPosition) {
-        saveScreenState(exitFullscreen: true)
+        saveVisibleScreenState(exitFullscreen: true)
 
         // If we hid the dock then we unhide it.
         hiddenDock = nil
@@ -573,8 +672,9 @@ class QuickTerminalController: BaseTerminalController {
             // Make sure we unset the state no matter what
             self.previousApp = nil
 
-            if !previousApp.isTerminated {
-                // Ignore the result, it doesn't change our behavior.
+            if NSApp.isFrontmost && !previousApp.isTerminated {
+                // A nonactivating panel can leave another app frontmost. Let it
+                // keep focus, especially when clicking away from Quick Terminal.
                 _ = previousApp.activate(options: [])
             }
         }
@@ -595,6 +695,7 @@ class QuickTerminalController: BaseTerminalController {
         }, completionHandler: {
             // This causes the window to be removed from the screen list and macOS
             // handles what should be focused next.
+            guard !self.visible else { return }
             window.orderOut(self)
             // If our application is hidden previously, we hide it again
             if (NSApp.delegate as? AppDelegate)?.hiddenState != nil {
@@ -608,7 +709,10 @@ class QuickTerminalController: BaseTerminalController {
 
         defer { updateColorSchemeForSurfaceTree() }
         // Change the collection behavior of the window depending on the configuration.
-        window.collectionBehavior = derivedConfig.quickTerminalSpaceBehavior.collectionBehavior
+        let collectionBehavior = derivedConfig.quickTerminalSpaceBehavior.collectionBehavior
+        if window.collectionBehavior != collectionBehavior {
+            window.collectionBehavior = collectionBehavior
+        }
 
         // If our window is not visible, then no need to sync the appearance yet.
         // Some APIs such as window blur have no effect unless the window is visible.
@@ -645,24 +749,23 @@ class QuickTerminalController: BaseTerminalController {
         return await super.confirmCloseAsync(messageText: messageText, informativeText: informativeText, confirmButtonTitle: confirmButtonTitle)
     }
 
-    private func showNoNewTabAlert() {
-        guard let window else { return }
-        let alert = NSAlert()
-        alert.messageText = "Cannot Create New Tab"
-        alert.informativeText = "Tabs aren't supported in the Quick Terminal."
-        alert.addButton(withTitle: "OK")
-        alert.alertStyle = .warning
-        alert.beginSheetModal(for: window)
-    }
     // MARK: First Responder
 
     @IBAction override func closeWindow(_ sender: Any) {
-        // Instead of closing the window, we animate it out.
         animateOut()
     }
 
     @IBAction func newTab(_ sender: Any?) {
-        showNoNewTabAlert()
+        if let surface = focusedSurface?.surface {
+            ghostty.newTab(surface: surface)
+        } else {
+            createTab(config: nil)
+        }
+    }
+
+    @IBAction func closeTab(_ sender: Any?) {
+        guard let id = selectedTabID else { return }
+        requestCloseTabs([id], hideLastTab: true)
     }
 
     @IBAction func toggleGhosttyFullScreen(_ sender: Any) {
@@ -730,12 +833,212 @@ class QuickTerminalController: BaseTerminalController {
         terminalViewContainer?.ghosttyConfigDidChange(config, preferredBackgroundColor: nil)
     }
 
-    @objc private func onNewTab(notification: SwiftUI.Notification) {
-        guard let surfaceView = notification.object as? Ghostty.SurfaceView else { return }
-        guard let window = surfaceView.window else { return }
-        guard window.windowController is QuickTerminalController else { return }
-        // Tabs aren't supported with Quick Terminals or derivatives
-        showNoNewTabAlert()
+    @objc private func onCloseWindow(_ notification: Notification) {
+        guard let surface = notification.object as? Ghostty.SurfaceView, ownsSurface(surface) else { return }
+        animateOut()
+    }
+
+    @objc private func onNewTab(notification: Notification) {
+        guard let surface = notification.object as? Ghostty.SurfaceView, ownsSurface(surface) else { return }
+        createTab(
+            config: notification.userInfo?[Ghostty.Notification.NewSurfaceConfigKey] as? Ghostty.SurfaceConfiguration,
+            after: surface)
+    }
+
+    @objc private func onTabAction(_ notification: Notification) {
+        guard let surface = notification.object as? Ghostty.SurfaceView,
+              let index = tabs.firstIndex(where: { $0.tree.contains(surface) }) else { return }
+
+        switch notification.name {
+        case Ghostty.Notification.ghosttyGotoTab:
+            guard let action = notification.userInfo?[Ghostty.Notification.GotoTabKey] as? ghostty_action_goto_tab_e else {
+                return
+            }
+            let destination: Int
+            switch action {
+            case GHOSTTY_GOTO_TAB_PREVIOUS: destination = (index + tabs.count - 1) % tabs.count
+            case GHOSTTY_GOTO_TAB_NEXT: destination = (index + 1) % tabs.count
+            case GHOSTTY_GOTO_TAB_LAST: destination = tabs.count - 1
+            default:
+                guard action.rawValue > 0 else { return }
+                destination = min(Int(action.rawValue) - 1, tabs.count - 1)
+            }
+            selectTab(tabs[destination].id)
+
+        case .ghosttyMoveTab:
+            guard let action = notification.userInfo?[Notification.Name.GhosttyMoveTabKey] as? Ghostty.Action.MoveTab else {
+                return
+            }
+            let amount = min(max(-index, action.amount), tabs.count - 1 - index)
+            moveTab(from: index, to: index + amount)
+
+        case .ghosttyCloseTab:
+            requestCloseTabs([tabs[index].id], hideLastTab: true)
+
+        case .ghosttyCloseOtherTabs:
+            requestCloseTabs(Set(tabs.map(\.id)).subtracting([tabs[index].id]))
+
+        case .ghosttyCloseTabsOnTheRight:
+            requestCloseTabs(Set(tabs.dropFirst(index + 1).map(\.id)))
+
+        default:
+            break
+        }
+    }
+
+    // MARK: Tabs
+
+    @discardableResult
+    func createTab(
+        config: Ghostty.SurfaceConfiguration?,
+        after parent: Ghostty.SurfaceView? = nil
+    ) -> Ghostty.SurfaceView? {
+        let tabID = parent.flatMap { view in tabs.first { $0.tree.contains(view) }?.id }
+        guard let tab = insertTab(config: config, after: tabID) else { return nil }
+        registerUndoForOpeningTabs([tab.id], action: "New Tab")
+        animateIn()
+        return tab.focusedSurface
+    }
+
+    @discardableResult
+    private func insertTab(config: Ghostty.SurfaceConfiguration?, after tabID: Tab.ID? = nil) -> Tab? {
+        guard let app = ghostty.app else { return nil }
+        var config = config ?? Ghostty.SurfaceConfiguration()
+        config.environmentVariables["GHOSTTY_QUICK_TERMINAL"] = "1"
+        let view = Ghostty.SurfaceView(app, baseConfig: config)
+        let tab = Tab(tree: SplitTree(view: view), focusedSurface: view)
+        let parentIndex = tabs.firstIndex { $0.id == tabID } ?? selectedTabIndex
+        let index = ghostty.config.windowNewTabPosition == "end" ? tabs.count : (parentIndex ?? -1) + 1
+        tabs.insert(tab, at: index)
+        selectTab(tab.id)
+        return tab
+    }
+
+    func selectTab(_ id: Tab.ID, focus: Ghostty.SurfaceView? = nil) {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return }
+        if id != selectedTabID {
+            commandPaletteIsShowing = false
+            if let index = selectedTabIndex, let focusedSurface, surfaceTree.contains(focusedSurface) {
+                tabs[index].focusedSurface = focusedSurface
+            }
+            deactivateCurrentTab()
+
+            switchingTabs = true
+            selectedTabID = id
+            surfaceTree = tab.tree
+            titleOverride = tab.titleOverride
+            switchingTabs = false
+        }
+
+        guard let view = focus ?? tab.titleSurface else { return }
+        focusedSurfaceDidChange(to: view)
+        if visible { Ghostty.moveFocus(to: view) }
+    }
+
+    private func deactivateCurrentTab() {
+        for view in surfaceTree {
+            view.focusDidChange(false)
+            if let surface = view.surface, view.isWindowVisible {
+                ghostty_surface_set_occlusion(surface, false)
+                view.isWindowVisible = false
+            }
+        }
+    }
+
+    func requestCloseTabs(_ ids: Set<Tab.ID>, hideLastTab: Bool = false) {
+        guard !ids.isEmpty, window?.attachedSheet == nil else { return }
+        if hideLastTab && tabs.count == 1 {
+            animateOut()
+            return
+        }
+
+        guard tabs.contains(where: { ids.contains($0.id) && $0.tree.contains(where: { $0.needsConfirmQuit }) }) else {
+            closeTabs(ids)
+            return
+        }
+
+        Task {
+            let response = await confirmCloseAsync(
+                messageText: "Close Terminal Tabs?",
+                informativeText: "Closing these tabs will kill their running processes.")
+            guard response == .alertFirstButtonReturn || response == .OK else { return }
+            closeTabs(ids)
+        }
+    }
+
+    private func closeTabs(_ ids: Set<Tab.ID>, action: String? = nil) {
+        let closed = tabs.enumerated().filter { ids.contains($0.element.id) }
+        guard !closed.isEmpty else { return }
+        let selection = selectedTabID
+        let action = action ?? (closed.count == 1 ? "Close Tab" : "Close Tabs")
+        removeTabs(ids)
+
+        undoManager?.setActionName(action)
+        undoManager?.registerUndo(withTarget: self, expiresAfter: undoExpiration) { target in
+            for (index, tab) in closed {
+                target.tabs.insert(tab, at: min(index, target.tabs.count))
+            }
+            if let selection { target.selectTab(selection) }
+            target.animateIn()
+            target.registerUndoForOpeningTabs(ids, action: action)
+        }
+    }
+
+    private func registerUndoForOpeningTabs(_ ids: Set<Tab.ID>, action: String) {
+        undoManager?.setActionName(action)
+        undoManager?.registerUndo(withTarget: self, expiresAfter: undoExpiration) { target in
+            target.closeTabs(ids, action: action)
+        }
+    }
+
+    private func removeTabs(_ ids: Set<Tab.ID>) {
+        let previousIndex = selectedTabIndex ?? 0
+        let removedBeforeSelection = tabs.prefix(previousIndex).filter { ids.contains($0.id) }.count
+        tabs.removeAll { ids.contains($0.id) }
+        guard let id = selectedTabID, ids.contains(id) else { return }
+        if tabs.isEmpty {
+            deactivateCurrentTab()
+            selectedTabID = nil
+            surfaceTree = .init()
+            titleOverride = nil
+            super.focusedSurfaceDidChange(to: nil)
+            animateOut()
+        } else {
+            selectTab(tabs[min(previousIndex - removedBeforeSelection, tabs.count - 1)].id)
+        }
+    }
+
+    func moveTabToNewWindow(_ id: Tab.ID, at position: NSPoint? = nil) {
+        guard hasMultipleTabs, let tab = tabs.first(where: { $0.id == id }) else { return }
+        removeTabs([id])
+        let controller = TerminalController.newWindow(
+            ghostty, tree: tab.tree, position: position, inheritBackgroundOpacity: isBackgroundOpaque)
+        controller.titleOverride = tab.titleOverride
+        if let view = tab.titleSurface { controller.focusSurface(view) }
+    }
+
+    func moveTabToNewWindow(containing surface: Ghostty.SurfaceView) -> Bool {
+        guard hasMultipleTabs, let tab = tabs.first(where: { $0.tree.contains(surface) }) else { return false }
+        moveTabToNewWindow(tab.id)
+        return true
+    }
+
+    func removeTabForSplit(_ id: Tab.ID) {
+        closeTabs([id], action: "Move Tab to Split")
+    }
+
+    func moveTab(_ source: Tab.ID, relativeTo destination: Tab.ID, after: Bool) {
+        guard source != destination,
+              let from = tabs.firstIndex(where: { $0.id == source }),
+              let target = tabs.firstIndex(where: { $0.id == destination }) else { return }
+        let insertion = target + (after ? 1 : 0)
+        moveTab(from: from, to: insertion - (from < insertion ? 1 : 0))
+    }
+
+    private func moveTab(from index: Int, to destination: Int) {
+        guard destination != index else { return }
+        let tab = tabs.remove(at: index)
+        tabs.insert(tab, at: destination)
     }
 
     private struct DerivedConfig {

@@ -959,7 +959,8 @@ extension Ghostty {
                 guard let surface = target.target.surface else { return }
                 guard let surfaceView = self.surfaceView(from: surface) else { return }
                 guard let appState = self.appState(fromView: surfaceView) else { return }
-                guard appState.config.windowDecorations else {
+                let isQuickTerminal = BaseTerminalController.controller(owning: surfaceView) is QuickTerminalController
+                guard isQuickTerminal || appState.config.windowDecorations else {
                     let alert = NSAlert()
                     alert.messageText = "Tabs are disabled"
                     alert.informativeText = "Enable window decorations to use tabs"
@@ -1264,7 +1265,9 @@ extension Ghostty {
                     guard let surfaceView = self.surfaceView(from: surface) else { return false }
 
                     // See gotoTab for notes on this check.
-                    guard (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
+                    let quickTerminal = BaseTerminalController.controller(owning: surfaceView) as? QuickTerminalController
+                    guard quickTerminal?.hasMultipleTabs == true ||
+                        (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
 
                     NotificationCenter.default.post(
                         name: .ghosttyMoveTab,
@@ -1295,6 +1298,10 @@ extension Ghostty {
 
                     // See gotoTab for notes on this check. A lone tab is already
                     // a window of its own, so there is nothing to move.
+                    if let quickTerminal = BaseTerminalController.controller(owning: surfaceView) as? QuickTerminalController {
+                        return quickTerminal.moveTabToNewWindow(containing: surfaceView)
+                    }
+
                     guard (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
 
                     surfaceView.window?.moveTabToNewWindow(nil)
@@ -1321,7 +1328,9 @@ extension Ghostty {
 
                     // Similar to goto_split (see comment there) about our performability,
                     // we should make this more accurate later.
-                    guard (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
+                    let quickTerminal = BaseTerminalController.controller(owning: surfaceView) as? QuickTerminalController
+                    guard quickTerminal?.hasMultipleTabs == true ||
+                        (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
 
                     NotificationCenter.default.post(
                         name: Notification.ghosttyGotoTab,
@@ -1839,9 +1848,10 @@ extension Ghostty {
                 let titleOverride = title.isEmpty ? nil : title
                 guard let surface = target.target.surface else { return false }
                 guard let surfaceView = self.surfaceView(from: surface) else { return false }
-                guard let window = surfaceView.window,
-                      let controller = window.windowController as? BaseTerminalController
-                else { return false }
+                guard let controller = BaseTerminalController.controller(owning: surfaceView) else { return false }
+                if let quickTerminal = controller as? QuickTerminalController {
+                    return quickTerminal.setTabTitle(titleOverride, containing: surfaceView)
+                }
                 controller.titleOverride = titleOverride
                 return true
 
